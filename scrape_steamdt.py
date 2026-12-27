@@ -5,8 +5,12 @@
 输出格式与 csqaq sub_kline 兼容，便于前端统一处理。
 """
 import json
+import math
 import time
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+
+CST_TZ = timezone(timedelta(hours=8))
 
 STEAMDT_URL = "https://www.steamdt.com"
 
@@ -46,6 +50,26 @@ def scrape_steamdt(page):
 
     kline_responses = []
     block_list = []
+    seen_bids = set()
+    nav_epoch = 0
+
+    def _append_block_entry(b, default_btype="HOT"):
+        if not isinstance(b, dict):
+            return
+        bid = str(b.get("typeVal") or b.get("id") or b.get("blockId") or "").strip()
+        bname = (b.get("name") or b.get("nameZh") or b.get("blockName") or "").strip()
+        btype = b.get("type") or default_btype
+        if bid and bname and bid not in seen_bids:
+            seen_bids.add(bid)
+            block_list.append({
+                "id": bid,
+                "name": bname,
+                "blockType": btype,
+                "trendList": b.get("trendList") or [],
+                "index": b.get("index"),
+                "riseFallRate": b.get("riseFallRate"),
+                "riseFallDiff": b.get("riseFallDiff"),
+            })
 
     def handle_response(response):
         url = response.url
@@ -61,70 +85,55 @@ def scrape_steamdt(page):
             if "/api/user/item/block/v1/relation" in url:
                 body = response.text()
                 parsed = json.loads(body)
-                if parsed.get("success") and parsed.get("data"):
-                    nonlocal block_list
+                if isinstance(parsed, dict) and parsed.get("success") and parsed.get("data"):
                     if not block_list:
                         data = parsed["data"]
                         if isinstance(data, dict):
-                            relation_list = data.get("relation", []) or []
-                            next_level_list = data.get("next_level", []) or []
-                            for b in relation_list:
-                                bid = str(b.get("typeVal") or b.get("id") or b.get("blockId") or "")
-                                bname = b.get("name") or b.get("nameZh") or b.get("blockName") or ""
-                                btype = b.get("type") or "HOT"
-                                if bid and bname:
-                                    block_list.append({
-                                        "id": bid, "name": bname, "blockType": btype,
-                                        "trendList": b.get("trendList") or [],
-                                        "index": b.get("index"),
-                                        "riseFallRate": b.get("riseFallRate"),
-                                        "riseFallDiff": b.get("riseFallDiff"),
-                                    })
-                            for b in next_level_list:
-                                bid = str(b.get("typeVal") or b.get("id") or b.get("blockId") or "")
-                                bname = b.get("name") or b.get("nameZh") or b.get("blockName") or ""
-                                btype = b.get("type") or "ITEM_TYPE"
-                                if bid and bname:
-                                    block_list.append({
-                                        "id": bid, "name": bname, "blockType": btype,
-                                        "trendList": b.get("trendList") or [],
-                                        "index": b.get("index"),
-                                        "riseFallRate": b.get("riseFallRate"),
-                                        "riseFallDiff": b.get("riseFallDiff"),
-                                    })
+                            for b in (data.get("relation", []) or []):
+                                _append_block_entry(b, "HOT")
+                            for b in (data.get("next_level", []) or []):
+                                _append_block_entry(b, "ITEM_TYPE")
                         elif isinstance(data, list):
                             for b in data:
-                                bid = str(b.get("typeVal") or b.get("id") or b.get("blockId") or "")
-                                bname = b.get("name") or b.get("nameZh") or b.get("blockName") or ""
-                                btype = b.get("type") or "HOT"
-                                if bid and bname:
-                                    block_list.append({
-                                        "id": bid, "name": bname, "blockType": btype,
-                                        "trendList": b.get("trendList") or [],
-                                        "index": b.get("index"),
-                                        "riseFallRate": b.get("riseFallRate"),
-                                        "riseFallDiff": b.get("riseFallDiff"),
-                                    })
+                                _append_block_entry(b, "HOT")
                         print(f"  [拦截] block/relation: {len(block_list)} 个板块", flush=True)
 
             if "/api/user/statistics/v1/kline" in url or "/api/user/item/block/v1/kline" in url:
                 body = response.text()
                 parsed = json.loads(body)
-                if parsed.get("success") and parsed.get("data") and isinstance(parsed["data"], list):
+                if isinstance(parsed, dict) and parsed.get("success") and isinstance(parsed.get("data"), list):
+                    source = "block" if "/api/user/item/block/v1/kline" in url else "broad"
                     ktype = None
-                    if "/api/user/item/block/v1/kline" in url:
+                    resp_block_id = None
+                    if source == "block":
                         try:
                             pd = json.loads(response.request.post_data or "{}")
-                            ktype = pd.get("klineType")
-                        except Exception:
-                            pass
+                            if isinstance(pd, dict):
+                                raw_kt = pd.get("klineType")
+                                if raw_kt is not None:
+                                    ktype = int(raw_kt)
+                                bid_val = pd.get("typeVal") or pd.get("blockId") or pd.get("id")
+                                if bid_val is not None and str(bid_val) != "":
+                                    resp_block_id = str(bid_val)
+                        except Exception as parse_err:
+                            print(f"  [拦截] block kline 参数解析失败: {parse_err}", flush=True)
                     else:
                         params = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-                        ktype = int(params.get("type", [0])[0])
-                    kline_responses.append({"ktype": ktype, "data": parsed["data"]})
-                    print(f"  [拦截] kline ktype={ktype}: {len(parsed['data'])} 条", flush=True)
+                        try:
+                            ktype = int(params.get("type", [0])[0])
+                        except (ValueError, TypeError):
+                            ktype = None
+                    if ktype is not None:
+                        kline_responses.append({
+                            "source": source,
+                            "block_id": resp_block_id,
+                            "ktype": ktype,
+                            "epoch": nav_epoch,
+                            "data": parsed["data"],
+                        })
+                        print(f"  [拦截] kline ({source}) ktype={ktype}: {len(parsed['data'])} 条", flush=True)
         except Exception as e:
-            pass
+            print(f"  [拦截] handle_response 异常: {type(e).__name__}: {e}", flush=True)
 
     page.on("response", handle_response)
 
@@ -150,22 +159,46 @@ def scrape_steamdt(page):
         }""")
 
     def _click_period(btn_text):
-        return page.evaluate(f"""() => {{
+        return page.evaluate("""(targetText) => {
             const items = document.querySelectorAll('.item.period');
-            for (const el of items) {{
-                if (el.textContent.trim() === '{btn_text}' && el.offsetParent !== null) {{ el.click(); return true; }}
-            }}
+            for (const el of items) {
+                if (el.textContent.trim() === targetText && el.offsetParent !== null) { el.click(); return true; }
+            }
             return false;
-        }}""")
+        }""", btn_text)
 
-    def _wait_for_ktype(ktype, timeout=10000):
+    def _find_latest_kline(ktype, source=None, block_id=None, epoch=None):
+        bid_str = str(block_id) if block_id is not None else None
+        for kr in reversed(kline_responses):
+            if kr.get("ktype") != ktype:
+                continue
+            if source is not None and kr.get("source") != source:
+                continue
+            if epoch is not None and kr.get("epoch") != epoch:
+                continue
+            if bid_str is not None and kr.get("block_id") is not None and kr.get("block_id") != bid_str:
+                continue
+            if len(kr.get("data") or []) > 0:
+                return kr["data"]
+        return None
+
+    def _wait_for_ktype(ktype, timeout=10000, source=None, block_id=None, epoch=None):
         end = time.time() + timeout / 1000
         while time.time() < end:
-            for kr in kline_responses:
-                if kr["ktype"] == ktype and len(kr["data"]) > 5:
-                    return kr["data"]
+            matched = _find_latest_kline(ktype, source=source, block_id=block_id, epoch=epoch)
+            if matched is not None:
+                return matched
             page.wait_for_timeout(500)
         return None
+
+    def _safe_optional_float(val, default=0.0):
+        if val is None or val == "":
+            return default
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else default
+        except (ValueError, TypeError):
+            return default
 
     def _convert(data_list):
         out = []
@@ -174,20 +207,48 @@ def scrape_steamdt(page):
                 continue
             try:
                 ts = int(item[0])
-                if ts < 1e12:
+                if ts < 10**12:
                     ts *= 1000
+                o = float(item[1])
+                c = float(item[2])
+                h = float(item[3])
+                l = float(item[4])
+                if not (math.isfinite(o) and math.isfinite(c) and math.isfinite(h) and math.isfinite(l)):
+                    continue
                 out.append({
                     "t": ts,
-                    "o": float(item[1]),
-                    "c": float(item[2]),
-                    "h": float(item[3]),
-                    "l": float(item[4]),
-                    "v": float(item[5]) if item[5] else 0,
-                    "tur": float(item[6]) if item[6] else 0,
+                    "o": o,
+                    "c": c,
+                    "h": h,
+                    "l": l,
+                    "v": _safe_optional_float(item[5], 0.0),
+                    "tur": _safe_optional_float(item[6], 0.0),
                 })
             except Exception:
                 continue
         return out
+
+    def _dedup_1day_by_date(kline_data):
+        """对1day数据按东八区日期去重，保留每天最后一条"""
+        date_map = {}
+        for k in (kline_data or []):
+            if not isinstance(k, dict):
+                continue
+            t = k.get("t")
+            if t is None:
+                continue
+            try:
+                ts = int(t)
+            except (ValueError, TypeError):
+                continue
+            if ts < 10**12:
+                ts *= 1000
+            date_str = datetime.fromtimestamp(ts / 1000, tz=CST_TZ).strftime('%Y-%m-%d')
+            if date_str not in date_map or ts > date_map[date_str][0]:
+                norm_k = dict(k)
+                norm_k["t"] = ts
+                date_map[date_str] = (ts, norm_k)
+        return [entry[1] for entry in sorted(date_map.values(), key=lambda x: x[0])]
 
     def _get_chart_expr():
         return """(window.__klineChart || (
@@ -202,30 +263,28 @@ def scrape_steamdt(page):
 
     def _merge_kline_list(existing, new_data):
         merged = {}
-        for item in existing:
-            t = item.get("t")
-            if t is not None:
-                merged[str(t)] = item
-        for item in new_data:
-            t = item.get("t")
-            if t is not None:
-                merged[str(t)] = item
-        result = list(merged.values())
-        result.sort(key=lambda x: int(x.get("t", 0)))
-        return result
+        for seq in (existing or [], new_data or []):
+            for item in seq:
+                if not isinstance(item, dict):
+                    continue
+                t = item.get("t")
+                if t is None:
+                    continue
+                try:
+                    ts = int(t)
+                except (ValueError, TypeError):
+                    continue
+                merged[ts] = item
+        return [merged[k] for k in sorted(merged.keys())]
 
-    def _load_steamdt_full_kline(ktype, max_slides=8, init_wait=10000):
+    def _load_steamdt_full_kline(ktype, max_slides=8, init_wait=10000, initial_data=None, source=None, block_id=None, epoch=None):
         print(f"  [dataZoom] SteamDT 加载 ktype={ktype} 完整历史...", flush=True)
-        end_wait = time.time() + init_wait / 1000
-        existing = []
-        while time.time() < end_wait:
-            for kr in kline_responses:
-                if kr["ktype"] == ktype and len(kr["data"]) > 5:
-                    existing = _convert(kr["data"])
-                    break
-            if existing:
-                break
-            page.wait_for_timeout(500)
+        existing = list(initial_data) if initial_data else []
+        matched = _wait_for_ktype(ktype, init_wait, source=source, block_id=block_id, epoch=epoch)
+        if matched:
+            existing = _merge_kline_list(existing, _convert(matched))
+        if ktype == KLINE_TYPE_MAP.get("1day") and existing:
+            existing = _dedup_1day_by_date(existing)
         prev_count = len(existing)
         if prev_count == 0:
             print(f"  [dataZoom] ⚠ 初始数据为空，跳过滑动", flush=True)
@@ -238,31 +297,33 @@ def scrape_steamdt(page):
                 page.evaluate(f"""{chart_expr} && {chart_expr}.scrollToDataIndex && {chart_expr}.scrollToDataIndex(0)""")
                 page.wait_for_timeout(1800)
 
-                new_data = None
-                for kr in reversed(kline_responses):
-                    if kr["ktype"] == ktype and len(kr["data"]) > 5:
-                        new_data = _convert(kr["data"])
-                        break
-
-                if new_data and len(new_data) > prev_count:
-                    print(f"  [dataZoom] 第{slide_idx+1}次滑动: {prev_count} -> {len(new_data)} 条", flush=True)
-                    existing = _merge_kline_list(existing, new_data)
-                    prev_count = len(existing)
-                    stable_rounds = 0
-                else:
-                    stable_rounds += 1
-                    if stable_rounds >= 1:
-                        print(f"  [dataZoom] 数据不再增长，停止滑动（最终 {prev_count} 条）", flush=True)
-                        break
+                raw_new = _find_latest_kline(ktype, source=source, block_id=block_id, epoch=epoch)
+                new_data = _convert(raw_new) if raw_new else None
+                if new_data:
+                    candidate = _merge_kline_list(existing, new_data)
+                    if len(candidate) > prev_count:
+                        print(f"  [dataZoom] 第{slide_idx+1}次滑动: {prev_count} -> {len(candidate)} 条", flush=True)
+                        existing = candidate
+                        prev_count = len(existing)
+                        stable_rounds = 0
+                        continue
+                stable_rounds += 1
+                if stable_rounds >= 2:
+                    print(f"  [dataZoom] 数据不再增长，停止滑动（最终 {prev_count} 条）", flush=True)
+                    break
             except Exception as e:
                 print(f"  [dataZoom] 滑动异常: {e}", flush=True)
                 break
 
         page.wait_for_timeout(1000)
+        if ktype == KLINE_TYPE_MAP.get("1day"):
+            existing = _dedup_1day_by_date(existing)
         return existing
 
     try:
         print(f"\n[1] 访问大盘BROAD页面...", flush=True)
+        nav_epoch += 1
+        broad_epoch = nav_epoch
         page.goto(f"{STEAMDT_URL}/section?type=BROAD", wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(3000)
         _dismiss_cookie()
@@ -283,16 +344,18 @@ def scrape_steamdt(page):
                 page.wait_for_timeout(2000)
             else:
                 page.wait_for_timeout(2000)
-                has_1day = any(kr["ktype"] == ktype and len(kr["data"]) > 5 for kr in kline_responses)
+                has_1day = _find_latest_kline(ktype, source="broad", epoch=broad_epoch) is not None
                 if not has_1day:
                     kline_responses.clear()
                     if _click_period(PERIOD_BTNS[pk]):
                         page.wait_for_timeout(3000)
                     else:
                         print(f"  ⚠ 未找到 {PERIOD_BTNS[pk]} 按钮，等待初始数据", flush=True)
-            data = _wait_for_ktype(ktype, 10000)
+            data = _wait_for_ktype(ktype, 10000, source="broad", epoch=broad_epoch)
             if data:
                 converted = _convert(data)
+                if pk == "1day":
+                    converted = _dedup_1day_by_date(converted)
                 broad_periods[pk] = converted
                 nz_v = sum(1 for d in converted if d["v"] > 0)
                 nz_tur = sum(1 for d in converted if d["tur"] > 0)
@@ -309,10 +372,19 @@ def scrape_steamdt(page):
                     page.wait_for_timeout(3000)
                 else:
                     page.wait_for_timeout(2000)
-                full_data = _load_steamdt_full_kline(KLINE_TYPE_MAP[pk], max_slides=max_slides)
-                if len(full_data) > len(broad_periods.get(pk, [])):
-                    broad_periods[pk] = full_data
-                    print(f"  ✓ 大盘 {pk} 最终: {len(full_data)} 条", flush=True)
+                full_data = _load_steamdt_full_kline(
+                    KLINE_TYPE_MAP[pk],
+                    max_slides=max_slides,
+                    initial_data=broad_periods.get(pk),
+                    source="broad",
+                    epoch=broad_epoch,
+                )
+                merged_broad = _merge_kline_list(broad_periods.get(pk, []), full_data)
+                if pk == "1day":
+                    merged_broad = _dedup_1day_by_date(merged_broad)
+                if len(merged_broad) > len(broad_periods.get(pk, [])):
+                    broad_periods[pk] = merged_broad
+                    print(f"  ✓ 大盘 {pk} 最终: {len(merged_broad)} 条", flush=True)
 
         result["broad"] = {"name": STEAMDT_BROAD_NAME, "id": "broad", "periods": broad_periods}
 
@@ -322,7 +394,10 @@ def scrape_steamdt(page):
             print(f"  [{i+1}/{len(block_list)}] {bname}({bid}, type={btype})...", flush=True)
             try:
                 kline_responses.clear()
-                page.goto(f"{STEAMDT_URL}/section?type={btype}&typeVal={bid}", wait_until="domcontentloaded", timeout=30000)
+                nav_epoch += 1
+                blk_epoch = nav_epoch
+                qs = urllib.parse.urlencode({"type": btype, "typeVal": bid})
+                page.goto(f"{STEAMDT_URL}/section?{qs}", wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(3000)
                 _dismiss_cookie()
                 page.wait_for_timeout(500)
@@ -341,14 +416,16 @@ def scrape_steamdt(page):
                         page.wait_for_timeout(2000)
                     else:
                         page.wait_for_timeout(2000)
-                        has_1day = any(kr["ktype"] == ktype and len(kr["data"]) > 5 for kr in kline_responses)
+                        has_1day = _find_latest_kline(ktype, source="block", block_id=bid, epoch=blk_epoch) is not None
                         if not has_1day:
                             kline_responses.clear()
                             if _click_period(PERIOD_BTNS[pk]):
                                 page.wait_for_timeout(3000)
-                    data = _wait_for_ktype(ktype, 15000)
+                    data = _wait_for_ktype(ktype, 15000, source="block", block_id=bid, epoch=blk_epoch)
                     if data:
                         converted = _convert(data)
+                        if pk == "1day":
+                            converted = _dedup_1day_by_date(converted)
                         block_periods[pk] = converted
                         nz_v = sum(1 for d in converted if d["v"] > 0)
                         print(f"    ✓ {pk}: {len(converted)} 条 vol非零{nz_v}", flush=True)
@@ -360,10 +437,18 @@ def scrape_steamdt(page):
                         page.wait_for_timeout(3000)
                     else:
                         page.wait_for_timeout(2000)
-                    full_1day = _load_steamdt_full_kline(KLINE_TYPE_MAP["1day"], max_slides=4)
-                    if len(full_1day) > len(block_periods.get("1day", [])):
-                        block_periods["1day"] = full_1day
-                        print(f"    ✓ {bname} 1day 最终: {len(full_1day)} 条", flush=True)
+                    full_1day = _load_steamdt_full_kline(
+                        KLINE_TYPE_MAP["1day"],
+                        max_slides=4,
+                        initial_data=block_periods.get("1day"),
+                        source="block",
+                        block_id=bid,
+                        epoch=blk_epoch,
+                    )
+                    merged_blk = _dedup_1day_by_date(_merge_kline_list(block_periods.get("1day", []), full_1day))
+                    if len(merged_blk) > len(block_periods.get("1day", [])):
+                        block_periods["1day"] = merged_blk
+                        print(f"    ✓ {bname} 1day 最终: {len(merged_blk)} 条", flush=True)
 
                 block_summary = {
                     "trendList": blk.get("trendList", []),
@@ -413,7 +498,10 @@ def scrape_steamdt(page):
         result["scrape_fail"] = f"{type(e).__name__}: {e}"
         print(f"  [ERROR] SteamDT采集异常: {type(e).__name__}: {e}", flush=True)
     finally:
-        page.remove_listener("response", handle_response)
+        try:
+            page.remove_listener("response", handle_response)
+        except Exception:
+            pass
 
     return result
 
