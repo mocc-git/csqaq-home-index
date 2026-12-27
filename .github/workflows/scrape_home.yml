@@ -12,6 +12,10 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+  actions: read
+
 concurrency:
   group: scrape-home-${{ github.repository }}
   cancel-in-progress: false
@@ -57,14 +61,14 @@ jobs:
           INPUT_INDICES: ${{ github.event.inputs.indices }}
           INPUT_PERIODS: ${{ github.event.inputs.periods }}
         run: |
-          ARGS=""
+          ARGS=()
           if [ -n "$INPUT_INDICES" ]; then
-            ARGS="$ARGS --indices $INPUT_INDICES"
+            ARGS+=(--indices "$INPUT_INDICES")
           fi
           if [ -n "$INPUT_PERIODS" ]; then
-            ARGS="$ARGS --periods $INPUT_PERIODS"
+            ARGS+=(--periods "$INPUT_PERIODS")
           fi
-          python scrape_home.py $ARGS
+          python scrape_home.py "${ARGS[@]}"
 
       - name: Upload result
         if: always()
