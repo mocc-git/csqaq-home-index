@@ -333,7 +333,7 @@ def _load_csqaq_full_kline(page, idx_id, period, api_data_ref, max_slides=6):
     return prev_count
 
 
-def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False, last_result=None):
+def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False, last_result=None, auto_discover_new=False):
     """抓取首页数据
 
     Args:
@@ -343,7 +343,9 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
         kline_periods: sub/kline 新接口周期列表（如 ['1hour', '4hour', '1day', '7day']），
                        None 表示不抓取真实 OHLCV
         skip_steamdt: D3模式专用，跳过SteamDT采集（由独立线程并行采集）
+        auto_discover_new: 为 True 时自动吸收 current_data.sub_index_data 中未硬编码的新板块 ID
     """
+    index_ids = list(index_ids or [])
     if kline_periods is None:
         kline_periods = []
     print(f"\n{'='*60}", flush=True)
@@ -458,12 +460,28 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
         page.wait_for_timeout(8000)
         print(f"  首页加载完成", flush=True)
 
-        # 2. 等待 current_data 加载
+        # 2. 等待 current_data 加载并动态吸收上游新板块（零硬编码）
         print(f"\n[2] 等待 current_data 加载...", flush=True)
         if api_data["current_data"]:
-            sub_count = len(api_data["current_data"].get("sub_index_data", []))
-            chg_count = len(api_data["current_data"].get("chg_type_data", []))
-            print(f"  ✓ current_data: {sub_count} 个指数, {chg_count} 个武器类型", flush=True)
+            sub_list = api_data["current_data"].get("sub_index_data", []) or []
+            chg_count = len(api_data["current_data"].get("chg_type_data", []) or [])
+            print(f"  ✓ current_data: {len(sub_list)} 个指数, {chg_count} 个武器类型", flush=True)
+            discovered_new = []
+            for item in sub_list:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    sid = int(item.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                sname = str(item.get("name") or "").strip()
+                if sname:
+                    INDEX_NAME_MAP[sid] = sname
+                if auto_discover_new and sid not in DEFAULT_INDEX_IDS and sid not in index_ids:
+                    index_ids.append(sid)
+                    discovered_new.append(f"{sid}:{sname or sid}")
+            if discovered_new:
+                print(f"  [自动发现新板块] 动态并入抓取队列: {', '.join(discovered_new)}", flush=True)
         else:
             print(f"  ✗ current_data 未加载", flush=True)
 
@@ -734,7 +752,7 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
     return result
 
 
-def run_csqaq_subset_thread(subset_index_ids, periods, kline_periods, group_id, last_result=None):
+def run_csqaq_subset_thread(subset_index_ids, periods, kline_periods, group_id, last_result=None, auto_discover_new=False):
     """D4线程：独立Playwright实例运行CSQAQ子集采集（跳过SteamDT）
 
     Args:
@@ -761,7 +779,8 @@ def run_csqaq_subset_thread(subset_index_ids, periods, kline_periods, group_id, 
             for attempt in range(max_retries + 1):
                 scrape_result = scrape_home(page, subset_index_ids, periods,
                                             kline_periods=kline_periods, skip_steamdt=True,
-                                            last_result=last_result)
+                                            last_result=last_result,
+                                            auto_discover_new=auto_discover_new)
                 if scrape_result.get("scrape_ok") or attempt == max_retries:
                     break
                 print(f"\n[D4-G{group_id}] 第 {attempt+1} 次抓取失败，重试...", flush=True)
@@ -877,7 +896,8 @@ def main():
             for i, group in enumerate(groups):
                 if group:
                     future_groups[i+1] = executor.submit(
-                        run_csqaq_subset_thread, group, periods, kline_periods, i+1, last_result)
+                        run_csqaq_subset_thread, group, periods, kline_periods, i+1, last_result,
+                        auto_discover_new=(i == 0 and not args.indices))
                     time.sleep(2)  # 错峰启动，避免同时启动多个浏览器实例
             time.sleep(2)
             future_steamdt = executor.submit(run_steamdt_thread)
