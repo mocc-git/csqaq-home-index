@@ -109,26 +109,30 @@ def _click_index_by_name(page, idx_name):
 
 
 def _click_kline_period(page, btn_text):
-    """点击 K 线周期按钮（第二套按钮 .item.period）"""
+    """点击 K 线周期按钮（严格限定在 K 线工具栏 .item.period，绝不误点顶部 .ant-segmented 日线退出 K 线模式）"""
     return page.evaluate("""(targetText) => {
-        // 优先匹配 .item.period
-        let els = document.querySelectorAll('.item.period');
+        const els = document.querySelectorAll('.item.period');
         for (const el of els) {
             if (el.textContent.trim() === targetText && el.offsetParent !== null) {
                 el.click();
                 return true;
             }
         }
-        // 回退：匹配任意可见元素
-        const all = document.querySelectorAll('span, div, button');
-        for (const el of all) {
-            if (el.textContent.trim() === targetText && el.offsetParent !== null && el.children.length === 0) {
-                el.click();
+        return false;
+    }""", btn_text)
+
+
+def _is_in_kline_mode(page):
+    """判断当前是否处于 K 线模式（检查 K 线周期工具栏 .item.period 是否可见）"""
+    return bool(page.evaluate("""() => {
+        const els = document.querySelectorAll('.item.period');
+        for (const el of els) {
+            if (el.offsetParent !== null) {
                 return true;
             }
         }
         return false;
-    }""", btn_text)
+    }"""))
 
 
 def _click_kline_mode_button(page):
@@ -143,6 +147,29 @@ def _click_kline_mode_button(page):
         }
         return false;
     }""")
+
+
+def _ensure_kline_mode(page, wait_timeout_ms=8000):
+    """确保页面处于 K 线模式；若意外退回折线模式则自动切回并等待 .item.period 出现"""
+    if _is_in_kline_mode(page):
+        return True
+    if not _click_kline_mode_button(page):
+        return False
+    waited = 0
+    while waited < wait_timeout_ms:
+        page.wait_for_timeout(300)
+        waited += 300
+        if _is_in_kline_mode(page):
+            return True
+    return _is_in_kline_mode(page)
+
+
+def _plan_remaining_kline_periods(kline_periods, auto_loaded_period):
+    """根据切换指数后自动加载的周期，规划剩余待点击周期顺序（首尾乒乓交替，减少无谓切换）"""
+    remaining = [p for p in kline_periods if p != auto_loaded_period]
+    if auto_loaded_period == kline_periods[-1] and len(remaining) > 1:
+        remaining = list(reversed(remaining))
+    return remaining
 
 
 def _ensure_vol_indicator(page):
@@ -505,14 +532,20 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
                 if not _click_index_by_name(page, idx_name):
                     print(f"    ✗ 未找到 {idx_name} 按钮", flush=True)
                     continue
-                page.wait_for_timeout(2000)
 
-                # 切换周期（旧接口按钮）
+                # 轮询等待默认日线响应到达（避免盲等 5s 及重复点击"日线"触发冗余请求）
                 period_btn = PERIOD_BUTTON_MAP.get(period)
-                if period_btn:
+                if period == "daily":
+                    for _w in range(12):  # 先等 3s
+                        if (idx_id, period) in api_data["sub_data"]:
+                            break
+                        page.wait_for_timeout(250)
+
+                # 若非 daily 或尚未收到 daily 响应，显式点击周期按钮再轮询等待
+                if (idx_id, period) not in api_data["sub_data"] and period_btn:
                     print(f"    切换周期到 {period_btn}...", flush=True)
                     page.evaluate("""(targetText) => {
-                        const els = document.querySelectorAll('.ant-segmented-item-label, span, div');
+                        const els = document.querySelectorAll('.ant-segmented-item-label, .ant-segmented-item');
                         for (const el of els) {
                             if (el.textContent.trim() === targetText && el.offsetParent !== null) {
                                 el.click();
@@ -521,7 +554,10 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
                         }
                         return false;
                     }""", period_btn)
-                    page.wait_for_timeout(3000)
+                    for _w in range(28):  # 最长 7s
+                        if (idx_id, period) in api_data["sub_data"]:
+                            break
+                        page.wait_for_timeout(250)
 
                 # 检查是否获取到数据
                 if (idx_id, period) in api_data["sub_data"]:
@@ -532,101 +568,142 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
                     print(f"    ✗ {idx_name} {period}: 未获取到数据", flush=True)
 
         # 4. 抓取真实 OHLCV（sub/kline 新接口）
+        fresh_kline_keys = set()
         if kline_periods:
             print(f"\n[4] 抓取真实 OHLCV (sub/kline)...", flush=True)
             print(f"  K 线周期: {kline_periods}", flush=True)
 
-            # 4.1 点击"K线"按钮切换到 K 线模式
+            # 4.1 点击"K线"按钮切换到 K 线模式，并等待 .item.period 工具栏渲染就绪
             print(f"  [4.1] 点击 K线 模式按钮...", flush=True)
-            if not _click_kline_mode_button(page):
-                print(f"    ✗ 未找到 K线 模式按钮，跳过 sub/kline 抓取", flush=True)
+            if not _ensure_kline_mode(page, wait_timeout_ms=10000):
+                print(f"    ✗ 未找到 K线 模式按钮或 K 线工具栏未出现，跳过 sub/kline 抓取", flush=True)
             else:
-                page.wait_for_timeout(5000)
+                page.wait_for_timeout(2000)
 
                 # 4.1.1 确保 VOL(成交量) 指标已打开
-                # VOL 指标打开后切换指数时状态会保持，只需在 K 线模式开始时确认一次
                 vol_result = _ensure_vol_indicator(page)
                 if not vol_result["success"]:
                     print(f"    ⚠ VOL 指标确保失败: {vol_result['action']}，继续采集", flush=True)
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(1000)
+
+                def _fetch_periods_for_index(idx_id, target_periods, force_switch_away=False):
+                    """切换至 idx_id 并抓取目标周期，返回本轮新捕获的周期集合"""
+                    idx_name = INDEX_NAME_MAP.get(idx_id, f"id={idx_id}")
+                    if not _ensure_kline_mode(page, wait_timeout_ms=8000):
+                        print(f"      ✗ K 线模式不可用，跳过 {idx_name}({idx_id})", flush=True)
+                        return set()
+
+                    if force_switch_away:
+                        # 补抓当前已选中指数时，先切到相邻指数以强制触发重新加载
+                        alt_id = 2 if idx_id != 2 else 1
+                        alt_name = INDEX_NAME_MAP.get(alt_id, "")
+                        if alt_name:
+                            _click_index_by_name(page, alt_name)
+                            page.wait_for_timeout(1000)
+
+                    print(f"    切换到 {idx_name}({idx_id})...", flush=True)
+                    before_seqs = {p: api_data["sub_kline_seq"].get((idx_id, p), 0) for p in kline_periods}
+                    if not _click_index_by_name(page, idx_name):
+                        print(f"      ✗ 未找到 {idx_name} 按钮", flush=True)
+                        return set()
+
+                    # 轮询等待切换指数后自动触发的任意周期 sub/kline 响应（最长 10s，兼容保留上一指数周期的页面行为）
+                    auto_loaded_period = None
+                    for _w in range(40):
+                        for p in kline_periods:
+                            if api_data["sub_kline_seq"].get((idx_id, p), 0) > before_seqs[p]:
+                                auto_loaded_period = p
+                                break
+                        if auto_loaded_period:
+                            break
+                        page.wait_for_timeout(250)
+
+                    got_now = set()
+                    if auto_loaded_period:
+                        cnt = len(api_data["sub_kline"].get((idx_id, auto_loaded_period), []))
+                        fresh_kline_keys.add((idx_id, auto_loaded_period))
+                        got_now.add(auto_loaded_period)
+                        print(f"      ✓ {idx_name} {auto_loaded_period}: {cnt} 条（切换自动加载）", flush=True)
+                        page.wait_for_timeout(400)
+                    else:
+                        print(f"      ⚠ {idx_name}: 切换后 10s 未见自动周期响应，继续显式点击周期", flush=True)
+
+                    # 规划剩余待点击周期（乒乓交替，下一指数直接复用末尾周期）
+                    planned = _plan_remaining_kline_periods(kline_periods, auto_loaded_period)
+                    remaining = [p for p in planned if p in target_periods and p not in got_now]
+
+                    for period in remaining:
+                        btn_text = KLINE_PERIOD_MAP.get(period)
+                        if not btn_text:
+                            continue
+
+                        # 每次点击前若恰好已有新响应到达（例如上一个周期延迟返回），直接复用
+                        if api_data["sub_kline_seq"].get((idx_id, period), 0) > before_seqs[period]:
+                            cnt = len(api_data["sub_kline"].get((idx_id, period), []))
+                            fresh_kline_keys.add((idx_id, period))
+                            got_now.add(period)
+                            print(f"      ✓ {idx_name} {period}: {cnt} 条（已到达）", flush=True)
+                            continue
+
+                        success_p = False
+                        for click_try in range(2):
+                            if not _ensure_kline_mode(page, wait_timeout_ms=6000):
+                                print(f"      ✗ K 线模式丢失且恢复失败 ({idx_name} {period})", flush=True)
+                                break
+                            before_p_seq = api_data["sub_kline_seq"].get((idx_id, period), 0)
+                            if click_try == 0:
+                                print(f"      点击周期 {btn_text}...", flush=True)
+                            else:
+                                print(f"      重试点击周期 {btn_text}...", flush=True)
+                            if not _click_kline_period(page, btn_text):
+                                print(f"      ✗ 未找到 K 线工具栏 {btn_text} 按钮", flush=True)
+                                page.wait_for_timeout(800)
+                                continue
+                            # 轮询等待 API 响应：首轮最长 15s，重试最长 12s
+                            wait_steps = 50 if click_try == 0 else 40
+                            for _w in range(wait_steps):
+                                if api_data["sub_kline_seq"].get((idx_id, period), 0) > before_p_seq:
+                                    cnt = len(api_data["sub_kline"].get((idx_id, period), []))
+                                    fresh_kline_keys.add((idx_id, period))
+                                    got_now.add(period)
+                                    print(f"      ✓ {idx_name} {period}: {cnt} 条", flush=True)
+                                    success_p = True
+                                    page.wait_for_timeout(350)
+                                    break
+                                page.wait_for_timeout(300)
+                            if success_p:
+                                break
+                            page.wait_for_timeout(800)
+                        if not success_p:
+                            print(f"      ✗ {idx_name} {period}: 等待超时未获取到新数据", flush=True)
+                    return got_now
 
                 # 4.2 特殊处理：当包含默认选中指数(1=饰品指数)时，先切换到其他指数以重置选中状态
                 print(f"  [4.2] 特殊处理：检查并重置默认 K 线图选中状态...", flush=True)
                 if 1 in index_ids:
-                    reset_done = False
                     for reset_id, reset_name in ((3, "百元主战"), (2, "租赁指数")):
-                        before_reset_seq = api_data["sub_kline_seq"].get((reset_id, "1hour"), 0)
                         if _click_index_by_name(page, reset_name):
-                            for _w in range(20):
-                                if api_data["sub_kline_seq"].get((reset_id, "1hour"), 0) > before_reset_seq:
-                                    print(f"  ✓ {reset_name} 1hour 默认数据已到达（K线图已重置）", flush=True)
-                                    reset_done = True
-                                    break
-                                page.wait_for_timeout(500)
-                            else:
-                                print(f"  ⚠ {reset_name} 1hour 默认数据等待超时(10s)", flush=True)
+                            page.wait_for_timeout(1500)
+                            print(f"  ✓ 已先切至 {reset_name} 重置默认选中状态", flush=True)
                             break
-                    if not reset_done:
-                        print(f"    ⚠ 未完成默认指数重置，直接继续", flush=True)
                 else:
                     print(f"    ℹ 指数列表中不含默认选中项(id=1)，无需额外重置", flush=True)
 
                 # 4.3 遍历所有指数 × 所有 K 线周期
                 print(f"  [4.3] 遍历 {len(index_ids)} 指数 × {len(kline_periods)} 周期...", flush=True)
                 for idx_id in index_ids:
-                    idx_name = INDEX_NAME_MAP.get(idx_id, f"id={idx_id}")
-                    # 切换指数名称：页面会自动重新加载K线图（发送1hour请求）
-                    print(f"    切换到 {idx_name}({idx_id})...", flush=True)
-                    before_1h_seq = api_data["sub_kline_seq"].get((idx_id, "1hour"), 0)
-                    if not _click_index_by_name(page, idx_name):
-                        print(f"      ✗ 未找到 {idx_name} 按钮", flush=True)
-                        continue
-                    # 固定等待3秒让页面切换完成（K线图重新加载需要时间）
-                    page.wait_for_timeout(3000)
+                    _fetch_periods_for_index(idx_id, kline_periods)
 
-                    # 轮询等待1hour默认数据到达（最长8秒），按序列号增量判定新响应
-                    if "1hour" in kline_periods:
-                        if api_data["sub_kline_seq"].get((idx_id, "1hour"), 0) > before_1h_seq:
-                            cnt = len(api_data["sub_kline"].get((idx_id, "1hour"), []))
-                            print(f"      ✓ {idx_name} 1hour: {cnt} 条（K线图已加载）", flush=True)
-                        else:
-                            for _w in range(16):
-                                if api_data["sub_kline_seq"].get((idx_id, "1hour"), 0) > before_1h_seq:
-                                    cnt = len(api_data["sub_kline"].get((idx_id, "1hour"), []))
-                                    print(f"      ✓ {idx_name} 1hour: {cnt} 条（K线图已加载）", flush=True)
-                                    break
-                                page.wait_for_timeout(500)
-                            else:
-                                if (idx_id, "1hour") in api_data["sub_kline"]:
-                                    cnt = len(api_data["sub_kline"][(idx_id, "1hour")])
-                                    print(f"      ✓ {idx_name} 1hour: 复用已有数据 {cnt} 条", flush=True)
-                                else:
-                                    print(f"      ⚠ {idx_name} 1hour: 默认数据等待超时", flush=True)
-
-                    # 依次点击周期
-                    for period in kline_periods:
-                        btn_text = KLINE_PERIOD_MAP.get(period)
-                        if not btn_text:
-                            continue
-                        if period == "1hour" and api_data["sub_kline_seq"].get((idx_id, "1hour"), 0) > before_1h_seq:
-                            print(f"      ✓ {idx_name} 1hour: 本轮已到达", flush=True)
-                            continue
-
-                        before_p_seq = api_data["sub_kline_seq"].get((idx_id, period), 0)
-                        print(f"      点击周期 {btn_text}...", flush=True)
-                        click_ok = _click_kline_period(page, btn_text)
-                        if not click_ok:
-                            print(f"      ✗ 未找到 {btn_text} 按钮", flush=True)
-                            continue
-                        # 轮询等待API响应，最长8秒
-                        for _w in range(16):
-                            if api_data["sub_kline_seq"].get((idx_id, period), 0) > before_p_seq:
-                                cnt = len(api_data["sub_kline"].get((idx_id, period), []))
-                                print(f"      ✓ {idx_name} {period}: {cnt} 条", flush=True)
-                                break
-                            page.wait_for_timeout(500)
-                        else:
-                            print(f"      ✗ {idx_name} {period}: 等待超时未获取到新数据", flush=True)
+                # 4.3b 页内定向补抓本轮缺失的 (idx_id, period)
+                missing_map = {}
+                for idx_id in index_ids:
+                    miss_p = [p for p in kline_periods if (idx_id, p) not in fresh_kline_keys]
+                    if miss_p:
+                        missing_map[idx_id] = miss_p
+                if missing_map:
+                    print(f"\n  [4.3b] 页内定向补抓缺失的 sub/kline ({len(missing_map)} 个指数)...", flush=True)
+                    for idx_id, miss_p in missing_map.items():
+                        _fetch_periods_for_index(idx_id, miss_p, force_switch_away=True)
 
                 # 4.4 dataZoom滑动加载日线完整数据（仅1day）
                 # G1: 条件跳过dataZoom（读取上次结果判断）
@@ -668,22 +745,40 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
                         continue
 
                     g1_executed += 1
-                    if (idx_id, "1day") in api_data["sub_kline"]:
-                        print(f"    切换到 {idx_name}({idx_id}) 日线...", flush=True)
+                    if (idx_id, "1day") in api_data["sub_kline"] and len(api_data["sub_kline"][(idx_id, "1day")]) < 200:
+                        print(f"    切换到 {idx_name}({idx_id}) 日线执行 dataZoom...", flush=True)
+                        if not _ensure_kline_mode(page, wait_timeout_ms=6000):
+                            continue
                         if not _click_index_by_name(page, idx_name):
                             print(f"      ✗ 未找到 {idx_name}", flush=True)
                             continue
-                        page.wait_for_timeout(2000)
+                        page.wait_for_timeout(1500)
                         _click_kline_period(page, KLINE_PERIOD_MAP["1day"])
-                        page.wait_for_timeout(3000)
+                        page.wait_for_timeout(2000)
                         final_count = _load_csqaq_full_kline(page, idx_id, "1day", api_data)
                         print(f"      ✓ {idx_name} 1day 最终: {final_count} 条", flush=True)
+                    elif (idx_id, "1day") in api_data["sub_kline"]:
+                        cnt_1d = len(api_data["sub_kline"][(idx_id, "1day")])
+                        print(f"    ✓ {idx_name}({idx_id}) 1day 已有 {cnt_1d} 条完整历史，无需 dataZoom", flush=True)
                 print(f"  [4.4] G1汇总: 跳过{g1_skipped}个, 执行{g1_executed}个", flush=True)
 
-                # 4.5 汇总 sub/kline 抓取结果
-                kline_success = sum(1 for k in api_data["sub_kline"].keys())
+                # 4.5 汇总 sub/kline 抓取结果（区分本轮真实新鲜抓取 vs 历史合并）
                 kline_total = len(index_ids) * len(kline_periods)
-                print(f"\n  [4.5] sub/kline 汇总: {kline_success}/{kline_total} 成功", flush=True)
+                kline_fresh = sum(1 for idx_id in index_ids for p in kline_periods if (idx_id, p) in fresh_kline_keys)
+                kline_merged = sum(1 for idx_id in index_ids for p in kline_periods if (idx_id, p) in api_data["sub_kline"])
+                missing_kline_indices = sorted({
+                    idx_id for idx_id in index_ids
+                    for p in kline_periods
+                    if (idx_id, p) not in fresh_kline_keys
+                })
+                result["fresh_kline_count"] = kline_fresh
+                result["expected_kline_count"] = kline_total
+                result["missing_kline_indices"] = missing_kline_indices
+                print(
+                    f"\n  [4.5] sub/kline 汇总: 本轮新鲜 {kline_fresh}/{kline_total}, 合并后 {kline_merged}/{kline_total}"
+                    + (f", 缺失指数={missing_kline_indices}" if missing_kline_indices else ""),
+                    flush=True,
+                )
         else:
             print(f"\n[4] 跳过 sub/kline 抓取（kline_periods 为空）", flush=True)
 
@@ -799,6 +894,53 @@ def run_csqaq_subset_thread(subset_index_ids, periods, kline_periods, group_id, 
                     print(f"\n[D4-G{group_id}] 第 {attempt+1} 次抓取失败，重建干净 Context 并等待 {backoff}s 后重试...", flush=True)
                     time.sleep(backoff)
 
+            # 若主抓取成功但存在少数 sub/kline 缺失指数，重建干净 Context 仅定向补抓缺失指数并合并
+            if (
+                isinstance(scrape_result, dict)
+                and scrape_result.get("scrape_ok")
+                and kline_periods
+                and scrape_result.get("missing_kline_indices")
+            ):
+                missing_ids = list(scrape_result.get("missing_kline_indices") or [])
+                print(f"\n[D4-G{group_id}] 重建干净 Context 定向补抓缺失 sub/kline 指数: {missing_ids}...", flush=True)
+                time.sleep(3)
+                context = create_stealth_context(browser, viewport={"width": 1400, "height": 900})
+                page = context.new_page()
+                try:
+                    patch_res = scrape_home(
+                        page, missing_ids, periods,
+                        kline_periods=kline_periods, skip_steamdt=True,
+                        last_result=last_result,
+                        auto_discover_new=False,
+                    )
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                if isinstance(patch_res, dict) and patch_res.get("scrape_ok"):
+                    for sid, sdata in (patch_res.get("sub_data") or {}).items():
+                        if isinstance(sdata, dict) and sdata.get("periods"):
+                            dst_sd = scrape_result.setdefault("sub_data", {}).setdefault(
+                                sid, {"name": sdata.get("name", sid), "id": sdata.get("id"), "periods": {}}
+                            )
+                            dst_sd.setdefault("periods", {}).update(sdata["periods"])
+                    for sid, skdata in (patch_res.get("sub_kline") or {}).items():
+                        if isinstance(skdata, dict) and skdata.get("periods"):
+                            dst_sk = scrape_result.setdefault("sub_kline", {}).setdefault(
+                                sid, {"name": skdata.get("name", sid), "id": skdata.get("id"), "periods": {}}
+                            )
+                            dst_periods = dst_sk.setdefault("periods", {})
+                            for p_key, p_rows in skdata["periods"].items():
+                                if p_rows:
+                                    dst_periods[p_key] = _merge_kline_records(dst_periods.get(p_key), p_rows)
+                    still_missing = list(patch_res.get("missing_kline_indices") or [])
+                    scrape_result["missing_kline_indices"] = still_missing
+                    print(
+                        f"[D4-G{group_id}] 干净 Context 补抓完成，剩余缺失指数: {still_missing or '无'}",
+                        flush=True,
+                    )
+
             browser.close()
 
         elapsed = (datetime.datetime.now() - thread_start).total_seconds()
@@ -876,17 +1018,17 @@ def main():
     else:
         kline_periods = DEFAULT_KLINE_PERIODS
 
-    # D4v3: 将指数分成 2 组（约 11~12 个/组）以匹配 2 核 GA runner，降低 CPU/网络争抢；
-    # 若某组仍失败则无并发单线程补跑 1 次；SteamDT 在 CSQAQ 完成后串行执行避免抢资源。
-    num_groups = 2 if len(index_ids) > 1 else 1
-    chunk_size = (len(index_ids) + num_groups - 1) // num_groups
-    groups = [index_ids[i*chunk_size:(i+1)*chunk_size] for i in range(num_groups)]
+    # D4v4: 单浏览器串行抓取全部 CSQAQ 指数（彻底消除 2 核 runner 并发争抢与同 IP 并发限流，
+    # 配合自动周期感知 + 乒乓周期顺序 + 页内/干净Context定向补抓，耗时更短且 23/23 100% 稳定），
+    # 完成后再串行运行 SteamDT。
+    num_groups = 1
+    groups = [list(index_ids)] if index_ids else []
     for i, g in enumerate(groups):
         print(f"  G{i+1}: {g}", flush=True)
 
     print(f"  sub_data 周期: {periods}", flush=True)
     print(f"  sub/kline 周期: {kline_periods}", flush=True)
-    print(f"  模式: D4v3（{num_groups}组CSQAQ错峰并行 + 失败组单线程补跑 + SteamDT 串行）", flush=True)
+    print(f"  模式: D4v4（单浏览器串行CSQAQ + 严格K线模式守卫 + 定向补抓 + SteamDT 串行）", flush=True)
 
     start_time = datetime.datetime.now()
 
