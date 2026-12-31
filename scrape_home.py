@@ -454,11 +454,16 @@ def scrape_home(page, index_ids, periods, kline_periods=None, skip_steamdt=False
     page.on("response", handle_response)
 
     try:
-        # 1. 访问首页
+        # 1. 访问首页（放宽超时至 60s + 主动轮询等待 current_data 到达，避免死等 8s 误判失败）
         print(f"\n[1] 访问首页...", flush=True)
-        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(8000)
-        print(f"  首页加载完成", flush=True)
+        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=60000)
+        wait_start = time.time()
+        while time.time() - wait_start < 25:
+            if api_data["current_data"]:
+                break
+            page.wait_for_timeout(500)
+        page.wait_for_timeout(2000)
+        print(f"  首页加载完成 ({time.time() - wait_start:.1f}s)", flush=True)
 
         # 2. 等待 current_data 加载并动态吸收上游新板块（零硬编码）
         print(f"\n[2] 等待 current_data 加载...", flush=True)
@@ -771,21 +776,28 @@ def run_csqaq_subset_thread(subset_index_ids, periods, kline_periods, group_id, 
         with _sp() as p:
             launch_stealth_browser, create_stealth_context = _get_playwright_utils()
             browser = launch_stealth_browser(p, headless=True)
-            context = create_stealth_context(browser, viewport={"width": 1400, "height": 900})
-            page = context.new_page()
 
-            max_retries = 1
+            max_retries = 2
             scrape_result = None
             for attempt in range(max_retries + 1):
-                scrape_result = scrape_home(page, subset_index_ids, periods,
-                                            kline_periods=kline_periods, skip_steamdt=True,
-                                            last_result=last_result,
-                                            auto_discover_new=auto_discover_new)
-                if scrape_result.get("scrape_ok") or attempt == max_retries:
+                context = create_stealth_context(browser, viewport={"width": 1400, "height": 900})
+                page = context.new_page()
+                try:
+                    scrape_result = scrape_home(page, subset_index_ids, periods,
+                                                kline_periods=kline_periods, skip_steamdt=True,
+                                                last_result=last_result,
+                                                auto_discover_new=auto_discover_new)
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+                if scrape_result and scrape_result.get("scrape_ok"):
                     break
-                print(f"\n[D4-G{group_id}] 第 {attempt+1} 次抓取失败，重试...", flush=True)
-                page.goto("about:blank")
-                page.wait_for_timeout(1000)
+                if attempt < max_retries:
+                    backoff = 5 * (attempt + 1)
+                    print(f"\n[D4-G{group_id}] 第 {attempt+1} 次抓取失败，重建干净 Context 并等待 {backoff}s 后重试...", flush=True)
+                    time.sleep(backoff)
 
             browser.close()
 
@@ -864,8 +876,9 @@ def main():
     else:
         kline_periods = DEFAULT_KLINE_PERIODS
 
-    # D4v2: 将指数分成3组（约8个/组）— 减少并发数避免GA runner资源不足
-    num_groups = 3
+    # D4v3: 将指数分成 2 组（约 11~12 个/组）以匹配 2 核 GA runner，降低 CPU/网络争抢；
+    # 若某组仍失败则无并发单线程补跑 1 次；SteamDT 在 CSQAQ 完成后串行执行避免抢资源。
+    num_groups = 2 if len(index_ids) > 1 else 1
     chunk_size = (len(index_ids) + num_groups - 1) // num_groups
     groups = [index_ids[i*chunk_size:(i+1)*chunk_size] for i in range(num_groups)]
     for i, g in enumerate(groups):
@@ -873,7 +886,7 @@ def main():
 
     print(f"  sub_data 周期: {periods}", flush=True)
     print(f"  sub/kline 周期: {kline_periods}", flush=True)
-    print(f"  模式: D4v2 并行（{num_groups}组CSQAQ + 1个SteamDT = {num_groups+1}线程）", flush=True)
+    print(f"  模式: D4v3（{num_groups}组CSQAQ错峰并行 + 失败组单线程补跑 + SteamDT 串行）", flush=True)
 
     start_time = datetime.datetime.now()
 
@@ -889,23 +902,33 @@ def main():
 
     last_result = load_last_result() or {}
 
-    # D4v2: 4线程并行采集（3个CSQAQ子集 + 1个SteamDT），2秒错峰启动
     try:
-        with ThreadPoolExecutor(max_workers=num_groups + 1) as executor:
+        group_map = {i + 1: group for i, group in enumerate(groups) if group}
+        group_results = {}
+        with ThreadPoolExecutor(max_workers=max(len(group_map), 1)) as executor:
             future_groups = {}
-            for i, group in enumerate(groups):
-                if group:
-                    future_groups[i+1] = executor.submit(
-                        run_csqaq_subset_thread, group, periods, kline_periods, i+1, last_result,
-                        auto_discover_new=(i == 0 and not args.indices))
-                    time.sleep(2)  # 错峰启动，避免同时启动多个浏览器实例
-            time.sleep(2)
-            future_steamdt = executor.submit(run_steamdt_thread)
+            for gid, group in group_map.items():
+                future_groups[gid] = executor.submit(
+                    run_csqaq_subset_thread, group, periods, kline_periods, gid, last_result,
+                    auto_discover_new=(gid == 1 and not args.indices))
+                if gid < len(group_map):
+                    time.sleep(5)  # 错峰 5 秒启动，避免首屏并发打爆 2 核 runner
 
-            group_results = {}
             for gid, future in future_groups.items():
                 group_results[gid] = future.result()
-            steamdt_result = future_steamdt.result()
+
+        # 失败组无并发单线程兜底补跑 1 次
+        for gid, gres in list(group_results.items()):
+            if not (isinstance(gres, dict) and gres.get("scrape_ok")):
+                print(f"\n[D4v3] G{gid} 并发阶段未成功，无并发单线程补跑 1 次...", flush=True)
+                time.sleep(5)
+                group_results[gid] = run_csqaq_subset_thread(
+                    group_map[gid], periods, kline_periods, gid, last_result,
+                    auto_discover_new=(gid == 1 and not args.indices),
+                )
+
+        # SteamDT 在 CSQAQ 完成后串行运行，彻底避免抢占 CSQAQ 资源
+        steamdt_result = run_steamdt_thread()
 
         # 合并3个CSQAQ子集结果（D6 Option A: 全部非空子集均成功才算 scrape_ok）
         merged = {
