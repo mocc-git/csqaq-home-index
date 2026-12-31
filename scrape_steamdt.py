@@ -324,7 +324,16 @@ def scrape_steamdt(page):
         print(f"\n[1] 访问大盘BROAD页面...", flush=True)
         nav_epoch += 1
         broad_epoch = nav_epoch
-        page.goto(f"{STEAMDT_URL}/section?type=BROAD", wait_until="domcontentloaded", timeout=30000)
+        for goto_attempt in range(2):
+            try:
+                page.goto(f"{STEAMDT_URL}/section?type=BROAD", wait_until="domcontentloaded", timeout=60000)
+                break
+            except Exception as goto_err:
+                if goto_attempt == 0:
+                    print(f"  ⚠ BROAD页面访问超时/异常 ({type(goto_err).__name__})，5s 后重试...", flush=True)
+                    page.wait_for_timeout(5000)
+                else:
+                    raise
         page.wait_for_timeout(3000)
         _dismiss_cookie()
         page.wait_for_timeout(500)
@@ -397,7 +406,7 @@ def scrape_steamdt(page):
                 nav_epoch += 1
                 blk_epoch = nav_epoch
                 qs = urllib.parse.urlencode({"type": btype, "typeVal": bid})
-                page.goto(f"{STEAMDT_URL}/section?{qs}", wait_until="domcontentloaded", timeout=30000)
+                page.goto(f"{STEAMDT_URL}/section?{qs}", wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(3000)
                 _dismiss_cookie()
                 page.wait_for_timeout(500)
