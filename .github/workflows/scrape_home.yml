@@ -26,18 +26,30 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install playwright
-        run: pip install playwright
+        run: |
+          for i in 1 2 3; do
+            if pip install --no-cache-dir playwright; then break; fi
+            echo "pip install playwright failed (attempt $i/3)"
+            [ "$i" -eq 3 ] && exit 1
+            sleep $((i * 5))
+          done
 
       - name: Install Playwright Browsers
-        run: python -m playwright install --with-deps chromium
+        run: |
+          for i in 1 2 3; do
+            if python -m playwright install --with-deps chromium; then break; fi
+            echo "playwright install chromium failed (attempt $i/3)"
+            [ "$i" -eq 3 ] && exit 1
+            sleep $((i * 10))
+          done
 
       - name: Download last result for incremental mode
         continue-on-error: true
@@ -72,7 +84,9 @@ jobs:
 
       - name: Upload result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: home_result
           path: home_result.json
+          if-no-files-found: warn
+          retention-days: 7
