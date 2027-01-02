@@ -37,7 +37,7 @@ def scrape_steamdt(page):
         }
     """
     print(f"\n{'='*60}", flush=True)
-    print(f"  抓取 SteamDT 大盘+热门板块数据", flush=True)
+    print("  抓取 SteamDT 大盘+热门板块数据", flush=True)
     print(f"{'='*60}", flush=True)
 
     result = {
@@ -287,7 +287,7 @@ def scrape_steamdt(page):
             existing = _dedup_1day_by_date(existing)
         prev_count = len(existing)
         if prev_count == 0:
-            print(f"  [dataZoom] ⚠ 初始数据为空，跳过滑动", flush=True)
+            print("  [dataZoom] ⚠ 初始数据为空，跳过滑动", flush=True)
             return existing
 
         chart_expr = _get_chart_expr()
@@ -321,7 +321,7 @@ def scrape_steamdt(page):
         return existing
 
     try:
-        print(f"\n[1] 访问大盘BROAD页面...", flush=True)
+        print("\n[1] 访问大盘BROAD页面...", flush=True)
         nav_epoch += 1
         broad_epoch = nav_epoch
         for goto_attempt in range(2):
@@ -339,7 +339,7 @@ def scrape_steamdt(page):
         page.wait_for_timeout(500)
 
         if not _click_kline_tab():
-            print(f"  ⚠ 未找到K线图标签，尝试继续", flush=True)
+            print("  ⚠ 未找到K线图标签，尝试继续", flush=True)
         page.wait_for_timeout(3000)
 
         broad_periods = {}
@@ -412,7 +412,7 @@ def scrape_steamdt(page):
                 page.wait_for_timeout(500)
 
                 if not _click_kline_tab():
-                    print(f"    ⚠ 未找到K线图标签", flush=True)
+                    print("    ⚠ 未找到K线图标签", flush=True)
                 page.wait_for_timeout(3000)
 
                 block_periods = {}
@@ -475,7 +475,7 @@ def scrape_steamdt(page):
             except Exception as e:
                 print(f"    ✗ 失败: {type(e).__name__}: {e}", flush=True)
 
-        print(f"\n[3] 整理indices格式（兼容前端）...", flush=True)
+        print("\n[3] 整理indices格式（兼容前端）...", flush=True)
         indices = {}
         if result["broad"]:
             b = result["broad"]
@@ -498,7 +498,7 @@ def scrape_steamdt(page):
         if not result["scrape_ok"]:
             result["scrape_fail"] = "SteamDT大盘数据采集失败"
 
-        print(f"\n  SteamDT采集完成:", flush=True)
+        print("\n  SteamDT采集完成:", flush=True)
         print(f"    大盘周期: {list(broad_periods.keys())}", flush=True)
         print(f"    板块数量: {len(result['blocks'])}", flush=True)
         print(f"    状态: {'✓ 成功' if result['scrape_ok'] else '✗ 失败'}", flush=True)
@@ -535,4 +535,4 @@ if __name__ == "__main__":
         browser.close()
         with open("steamdt_result.json", "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
-        print(f"\n结果已保存到 steamdt_result.json")
+        print("\n结果已保存到 steamdt_result.json")
